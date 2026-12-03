@@ -260,8 +260,30 @@ the ST-LINK: check the USB cable (it must be the mini-USB connector, not the mic
 **4. Debug (VS Code).** With the *Cortex-Debug* extension, a launch configuration with
 `"servertype": "openocd"`, `"configFiles": ["board/stm32f4discovery.cfg"]`, `"rtos": "FreeRTOS"`
 and `"gdbPath"` pointing to `arm-none-eabi-gdb` in the STM32CubeIDE toolchain folder from step 2
-stops at `main()` and shows the FreeRTOS tasks. The commands above can be added as VS Code tasks
-(`.vscode/` is not in the repository).
+stops at `main()` and shows the FreeRTOS tasks. `.vscode/tasks.json` provides the steps above as
+the tasks `Build` (default, incremental `make`), `Build (full, CubeIDE headless)`, `Clean` and
+`Flash`; `.vscode/launch.json` is the matching debug configuration. `Flash` builds first, and
+<kbd>F5</kbd> starts the debugger after a build.
+
+### Troubleshooting the VS Code build
+
+**`Build` exits with code 1 and prints `Project: file:/…/stm32f411-freertos-keypad can't be
+found!`** – that is the *headless* STM32CubeIDE build, which imports an Eclipse project and
+therefore needs `.project` and `.cproject`. Both are gitignored and only created by **GENERATE
+CODE** in STM32CubeMX (step 2 of *Getting started*), so a fresh clone has neither: the import
+finds no project and CubeIDE exits with 1. Because `Flash` has `"dependsOn": "Build"`, it never
+starts afterwards, which makes flashing look broken as well. The default `Build` task does not use
+Eclipse at all: it runs `make -C Debug` with the CubeIDE GCC, so it works as soon as `Debug/`
+exists. Only `Build (full, CubeIDE headless)` needs the CubeMX project files, and it is needed
+again only after source files were added or removed.
+
+**`Build` stops with `Debug/makefile is missing`** – `Debug/` is build output and not in the
+repository. Run **GENERATE CODE** in CubeMX, then `Build (full, CubeIDE headless)` once; from then
+on the fast `Build` task is enough.
+
+**Flashing does nothing** – check the `Build` task first: `Flash` runs only after a successful
+build. Then check the cable (mini-USB, ST-LINK) and the OpenOCD output for `Error: open failed`.
+`Target voltage` far below 3 V means the board is not powered.
 
 ### Seeing the output
 
