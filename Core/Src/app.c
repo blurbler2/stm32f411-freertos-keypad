@@ -33,12 +33,15 @@
 #include "main.h"
 #include "keypad_rtos.h"
 #include "lcd1602.h"
+#include "bmp180.h"
+#include "hcsr04.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -49,11 +52,15 @@
 #define KEY_QUEUE_LEN           10u
 #define LED_QUEUE_LEN           10u
 #define BUTTON_DEBOUNCE_MS      50u
+#define BMP180_PERIOD_MS        1000u
+#define HCSR04_PERIOD_MS        200u
 
 #define PRIO_KEYPAD_TASK        (tskIDLE_PRIORITY + 3)
 #define PRIO_KEY_TASK           (tskIDLE_PRIORITY + 2)
 #define PRIO_LED_TASK           (tskIDLE_PRIORITY + 2)
 #define PRIO_BUTTON_TASK        (tskIDLE_PRIORITY + 2)
+#define PRIO_BMP180_TASK        (tskIDLE_PRIORITY + 2)
+#define PRIO_HCSR04_TASK        (tskIDLE_PRIORITY + 2)
 /* The LCD gatekeeper task runs at LCD1602_TASK_PRIORITY (idle + 1, lcd1602.h):
  * the display is slow and not urgent */
 
@@ -92,6 +99,7 @@ static keypad_rtos_t     keypad;         /* keypad instance + scan task + key qu
 static QueueHandle_t     ledQueue;       /* app_led_msg_t                           */
 static SemaphoreHandle_t buttonSem;      /* given from the EXTI interrupt           */
 static SemaphoreHandle_t uartMutex;      /* protects USART2 (shared resource)       */
+static volatile int32_t  airTemp_0p1 = 200;  /* from BMP180, default 20.0 degC      */
 
 static GPIO_TypeDef *const led_port[APP_LED_COUNT] = {
     LED_GREEN_GPIO_Port, LED_ORANGE_GPIO_Port, LED_RED_GPIO_Port, LED_BLUE_GPIO_Port
@@ -103,6 +111,8 @@ static const uint16_t led_pin[APP_LED_COUNT] = {
 static void KeyTask(void *pvParameters);
 static void LedTask(void *pvParameters);
 static void ButtonTask(void *pvParameters);
+static void Bmp180Task(void *pvParameters);
+static void Hcsr04Task(void *pvParameters);
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -207,7 +217,16 @@ void App_Init(void)
     }
     App_Display(0, "Keypad demo");
     App_Display(1, "Press a key");
-    App_Display(3, lcd1602_dma_active() ? "I2C: DMA" : "I2C: blocking");
+
+    /* Sensor tasks: BMP180 once per second (row 2), HC-SR04 several times per
+     * second (row 3). The BMP180 shares the I2C mutex with the LCD, the
+     * HC-SR04 uses TIM2/TIM3 and a task notification. */
+    if (xTaskCreate(Bmp180Task, "Bmp180", 256, NULL, PRIO_BMP180_TASK, &handle) != pdPASS) {
+        Error_Handler();
+    }
+    if (xTaskCreate(Hcsr04Task, "HC-SR04", 256, NULL, PRIO_HCSR04_TASK, &handle) != pdPASS) {
+        Error_Handler();
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,6 +306,101 @@ static void ButtonTask(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
             (void)xSemaphoreTake(buttonSem, 0);
         }
+    }
+}
+
+/**
+ * Formats temperature and pressure into one 20-column line:
+ * "T:21.3C p:989.4hPa" (negative temperatures keep their sign).
+ */
+static void format_climate(char *line, size_t size, int32_t t_0p1, int32_t p_pa)
+{
+    const char *sign = (t_0p1 < 0) ? "-" : "";
+    int32_t t = (t_0p1 < 0) ? -t_0p1 : t_0p1;
+
+    (void)snprintf(line, size, "T:%s%ld.%ldC p:%ld.%ldhPa", sign,
+                   (long)(t / 10), (long)(t % 10),
+                   (long)(p_pa / 100), (long)((p_pa % 100) / 10));
+}
+
+/**
+ * BMP180 sensor task: initialised in task context (vTaskDelay needs the
+ * scheduler), then one measurement per second. On any bus error the sensor is
+ * initialised again on the next round, so a reconnected module recovers.
+ * The temperature is also handed to the HC-SR04 task for the speed of sound.
+ */
+static void Bmp180Task(void *pvParameters)
+{
+    bmp180_t bmp;
+    char line[LCD1602_COLS + 1u];
+    (void)pvParameters;
+
+    memset(&bmp, 0, sizeof(bmp));
+
+    for (;;) {
+        if (!bmp.ready) {
+            if (bmp180_init(&bmp, &hi2c1, lcd1602_bus_mutex(),
+                            BMP180_OSS_DEFAULT) != BMP180_OK) {
+                App_Display(2, "BMP180: not found");
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                continue;
+            }
+        }
+
+        if (bmp180_measure(&bmp) != BMP180_OK) {
+            App_Display(2, "BMP180: read error");
+            bmp.ready = false;          /* re-read calibration on next round */
+            vTaskDelay(pdMS_TO_TICKS(BMP180_PERIOD_MS));
+            continue;
+        }
+
+        airTemp_0p1 = bmp.value.temperature_0p1;
+        format_climate(line, sizeof(line), bmp.value.temperature_0p1,
+                       bmp.value.pressure_pa);
+        App_Display(2, line);
+
+        vTaskDelay(pdMS_TO_TICKS(BMP180_PERIOD_MS));
+    }
+}
+
+/**
+ * HC-SR04 task: the trigger PWM and the echo capture run in hardware. The
+ * task only sleeps on the notification from the CC2 interrupt and formats the
+ * distance. Temperature from the BMP180 corrects the speed of sound.
+ */
+static void Hcsr04Task(void *pvParameters)
+{
+    hcsr04_t hc;
+    uint32_t echo_us = 0;
+    char line[LCD1602_COLS + 1u];
+    (void)pvParameters;
+
+    memset(&hc, 0, sizeof(hc));
+    if (hcsr04_start(&hc) != HCSR04_OK) {
+        App_Display(3, "HC-SR04: init err");
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+
+    /* The first pulse may have started before the capture was armed */
+    (void)hcsr04_wait_echo(&hc, &echo_us, pdMS_TO_TICKS(200));
+
+    for (;;) {
+        const hcsr04_status_t st = hcsr04_wait_echo(&hc, &echo_us, pdMS_TO_TICKS(200));
+
+        if (st == HCSR04_OK) {
+            const uint32_t mm = hcsr04_echo_to_mm(echo_us, airTemp_0p1);
+            (void)snprintf(line, sizeof(line), "d: %lu.%lu cm",
+                           (unsigned long)(mm / 10u), (unsigned long)(mm % 10u));
+            App_Display(3, line);
+        } else if (st == HCSR04_ERR_RANGE) {
+            App_Display(3, "d: out of range");
+        } else {
+            App_Display(3, "d: no echo");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(HCSR04_PERIOD_MS));
     }
 }
 
