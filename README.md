@@ -2,17 +2,20 @@
 
 A small FreeRTOS project for the **STM32F411E-DISCO** (32F411EDISCOVERY, MB1115) that reads a
 **4x4 key matrix** with a reusable keypad library, shows the key events on a **20x4 I2C LCD**
-(HD44780 behind a PCF8574T), reads a **BMP180** pressure/temperature sensor on the same bus and
-drives the four on-board LEDs.
+(HD44780 behind a PCF8574T), reads a **BMP180** pressure/temperature sensor on the same bus,
+measures distances with an **HC-SR04** ultrasonic sensor and drives the four on-board LEDs.
 It combines the building blocks from the RTOS course in one project: tasks, queues with a message
 struct, a binary semaphore given from an interrupt, mutexes for shared resources (UART, I2C bus),
 DMA with a semaphore from the "transfer complete" interrupt, a gatekeeper task for the display and
 task-switch tracing for a logic analyser.
 
 <p align="center">
-  <img src="docs/demo-lcd-and-keypad.jpg" width="450"
-       alt="Demo: STM32F411E-DISCO with the 4x4 keypad and the 20x4 LCD, which shows 'Keypad demo' and the last key event 'Key 9 RELEASE'">
+  <img src="docs/3-12-26-lecture-demo.jpg" width="450"
+       alt="Demo: STM32F411E-DISCO with the 20x4 LCD, keypad, BMP180 and HC-SR04; the LCD shows 'Keypad demo', 'Press a key', the BMP180 line 'T:22.6C p:1013.0hPa' and the distance 'd: 10.9 cm'">
 </p>
+
+The third LCD row shows temperature and pressure from the BMP180, the fourth row the distance
+from the HC-SR04, here 10.9 cm with a hand in front of the sensor.
 
 ```mermaid
 flowchart LR
