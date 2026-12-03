@@ -33,12 +33,14 @@
 #include "main.h"
 #include "keypad_rtos.h"
 #include "lcd1602.h"
+#include "bmp180.h"
 
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -49,11 +51,13 @@
 #define KEY_QUEUE_LEN           10u
 #define LED_QUEUE_LEN           10u
 #define BUTTON_DEBOUNCE_MS      50u
+#define BMP180_PERIOD_MS        1000u
 
 #define PRIO_KEYPAD_TASK        (tskIDLE_PRIORITY + 3)
 #define PRIO_KEY_TASK           (tskIDLE_PRIORITY + 2)
 #define PRIO_LED_TASK           (tskIDLE_PRIORITY + 2)
 #define PRIO_BUTTON_TASK        (tskIDLE_PRIORITY + 2)
+#define PRIO_BMP180_TASK        (tskIDLE_PRIORITY + 2)
 /* The LCD gatekeeper task runs at LCD1602_TASK_PRIORITY (idle + 1, lcd1602.h):
  * the display is slow and not urgent */
 
@@ -103,6 +107,7 @@ static const uint16_t led_pin[APP_LED_COUNT] = {
 static void KeyTask(void *pvParameters);
 static void LedTask(void *pvParameters);
 static void ButtonTask(void *pvParameters);
+static void Bmp180Task(void *pvParameters);
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -207,7 +212,12 @@ void App_Init(void)
     }
     App_Display(0, "Keypad demo");
     App_Display(1, "Press a key");
-    App_Display(3, lcd1602_dma_active() ? "I2C: DMA" : "I2C: blocking");
+
+    /* Sensor task: reads the BMP180 once per second and writes rows 2 and 3.
+     * It shares the I2C bus mutex with the LCD gatekeeper task. */
+    if (xTaskCreate(Bmp180Task, "Bmp180", 256, NULL, PRIO_BMP180_TASK, &handle) != pdPASS) {
+        Error_Handler();
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,6 +297,66 @@ static void ButtonTask(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS));
             (void)xSemaphoreTake(buttonSem, 0);
         }
+    }
+}
+
+/**
+ * Formats temperature in 0.1 degC as "T: 21.3 C" (handles negative values).
+ * Line is at most LCD1602_COLS characters plus the terminator.
+ */
+static void format_temperature(char *line, size_t size, int32_t t_0p1)
+{
+    const char *sign = (t_0p1 < 0) ? "-" : "";
+    int32_t t = (t_0p1 < 0) ? -t_0p1 : t_0p1;
+
+    (void)snprintf(line, size, "T: %s%ld.%ld C", sign,
+                   (long)(t / 10), (long)(t % 10));
+}
+
+/** Formats the pressure in Pa as "p: 989.4 hPa". */
+static void format_pressure(char *line, size_t size, int32_t p_pa)
+{
+    (void)snprintf(line, size, "p: %ld.%ld hPa",
+                   (long)(p_pa / 100), (long)((p_pa % 100) / 10));
+}
+
+/**
+ * BMP180 sensor task: initialised in task context (vTaskDelay needs the
+ * scheduler), then one measurement per second. On any bus error the sensor is
+ * initialised again on the next round, so a reconnected module recovers.
+ */
+static void Bmp180Task(void *pvParameters)
+{
+    bmp180_t bmp;
+    char line[LCD1602_COLS + 1u];
+    (void)pvParameters;
+
+    memset(&bmp, 0, sizeof(bmp));
+
+    for (;;) {
+        if (!bmp.ready) {
+            if (bmp180_init(&bmp, &hi2c1, lcd1602_bus_mutex(),
+                            BMP180_OSS_DEFAULT) != BMP180_OK) {
+                App_Display(2, "BMP180: not found");
+                App_Display(3, "");
+                vTaskDelay(pdMS_TO_TICKS(2000));
+                continue;
+            }
+        }
+
+        if (bmp180_measure(&bmp) != BMP180_OK) {
+            App_Display(2, "BMP180: read error");
+            bmp.ready = false;          /* re-read calibration on next round */
+            vTaskDelay(pdMS_TO_TICKS(BMP180_PERIOD_MS));
+            continue;
+        }
+
+        format_temperature(line, sizeof(line), bmp.value.temperature_0p1);
+        App_Display(2, line);
+        format_pressure(line, sizeof(line), bmp.value.pressure_pa);
+        App_Display(3, line);
+
+        vTaskDelay(pdMS_TO_TICKS(BMP180_PERIOD_MS));
     }
 }
 

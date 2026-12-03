@@ -35,6 +35,8 @@ tmp/*
 /tests/host/test_lcd.exe
 /tests/host/test_lcd1602
 /tests/host/test_lcd1602.exe
+/tests/host/test_bmp180
+/tests/host/test_bmp180.exe
 
 # OS
 .DS_Store
