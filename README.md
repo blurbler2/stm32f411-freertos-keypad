@@ -40,9 +40,10 @@ flowchart LR
 | Keypad library logic (debounce, hold, repeat, multi-key) | Unit-tested on the PC (`tests/host`) |
 | LCD driver `lcd1602` (20x4, gatekeeper task, I2C bus mutex, DMA, timing diagram) | Unit-tested on the PC against a simulated HD44780 behind a PCF8574, with mocked FreeRTOS and DMA interrupt |
 | Older LCD library `lcd_i2c` (blocking, no RTOS) | Unit-tested on the PC; no longer used by the application |
-| BMP180 compensation | Unit-tested on the PC with the data sheet example (15.0 °C, 699.64 hPa) |
+| BMP180 | Compensation unit-tested on the PC (data sheet case); temperature and pressure shown on the board |
+| HC-SR04 | Distance conversion unit-tested on the PC; distance shown on the board |
 | Complete firmware | Compiles and links for the STM32F411VE with arm-none-eabi-gcc against ST's HAL and FreeRTOS 10.3.1 |
-| Running on the real board | Keypad, LEDs and the 20x4 LCD with `lcd1602` work; the LCD is wired directly to PB7/PB8 (no level shifter needed), and its transfers run via DMA |
+| Running on the real board | Keypad, LEDs, the 20x4 LCD with `lcd1602`, the BMP180 and the HC-SR04 work; the LCD is wired directly to PB7/PB8 (no level shifter needed), and its transfers run via DMA |
 | `.ioc` file | Opened in STM32CubeMX 6.18.1 and generated, including the DMA channel for I2C1 (I2C1_TX, DMA1 Stream 6) and the I2C1 event/error interrupts (see [docs/cubemx-setup.md](docs/cubemx-setup.md), B5/B6) |
 
 ## What it does
@@ -55,11 +56,13 @@ flowchart LR
 | Key `D` | Running light: one step per press, auto-repeat while held |
 | Any key | Shown in the second LCD row and logged on USART2, e.g. `Key 5 PRESS`, `Key 5 HOLD`, `Key 5 RELEASE` |
 | Blue user button B1 | Toggle all LEDs (interrupt + semaphore), `Button B1` on the LCD |
-| BMP180 (I2C1, `0x77`) | Third and fourth LCD row: `T: 21.3 C` and `p: 989.4 hPa`, updated once per second |
+| BMP180 (I2C1, `0x77`) | Third LCD row: `T:21.3C p:989.4hPa`, updated once per second |
+| HC-SR04 (TIM2/TIM3) | Fourth LCD row: `d: 42.7 cm`, about 5 times per second; errors as `d: no echo` or `d: out of range` |
 
 The BMP180 task takes the same I2C bus mutex as the LCD driver; the mutex is released while the
 sensor converts. If the sensor is missing, the display shows `BMP180: not found` and the task
 retries every 2 s. Whether the LCD uses DMA is reported on USART2 (`LCD found, I2C with DMA`).
+The BMP180 temperature is also used for the speed of sound of the HC-SR04.
 
 The LCD is optional. Without it the rest works the same, and the log says `LCD not found`. When
 the display answers, the log says `LCD found, I2C with DMA`, or why it falls back to blocking I2C,
@@ -189,7 +192,38 @@ SDA/SCL.
 The driver reads the chip ID (`0x55`) and the 22 calibration bytes once, then measures once per
 second with `oss = 1`. The bus mutex is taken for each register transfer and released during the
 conversion (about 13 ms), so the LCD keeps working. If the sensor is missing, the display shows
-`BMP180: not found` and the task retries every 2 s.
+`BMP180: not found` and the task retries every 2 s. The temperature appears together with the
+pressure in the third LCD row.
+
+### HC-SR04 wiring
+
+The HC-SR04 runs on 5 V and its echo output is a 5 V pulse. The trigger accepts the 3.3 V high
+from the STM32.
+
+| HC-SR04 | Connection |
+|---|---|
+| VCC | 5 V (`5V` pin, P2 pin 3 or 4) |
+| GND | GND |
+| Trig | PA15 (P2 pin 40), TIM2_CH1 |
+| Echo | PC6 (P2 pin 47), TIM3_CH1 — **not directly**: 5 V output |
+
+For the echo, use the level shifter (for example channel 3: `HV3` = echo, `LV3` = PC6) or a
+1 kΩ / 2 kΩ divider to 3.3 V. PC6 is a timer input without internal pull-up.
+
+The timers are configured at runtime by `hcsr04.c`, so a CubeMX code generation does not disturb
+them:
+
+| Timer | Setting |
+|---|---|
+| TIM2 (trigger) | PWM mode 1, PA15, PSC 15, ARR 59999, CCR1 10 → 10 µs high every 60 ms |
+| TIM3 (echo) | PWM input, PC6, PSC 15, ARR 65535, slave reset on TI1FP1, CH1 rising, CH2 falling |
+| TIM3 NVIC | priority 5 (the capture callback uses `xTaskNotifyFromISR`) |
+
+PSC 15 assumes the 16 MHz APB1 timer clock of this project (`PSC = timer clock in MHz - 1`); the
+driver computes it from `HAL_RCC_GetPCLK1Freq()` and rejects a clock that is not a multiple of
+1 MHz. The CC2 interrupt sends the pulse width to the waiting task with a task notification; no
+delay loop and no polling. The distance is `echo_us * (331.3 + 0.606 * T) / 2`, with `T` from the
+BMP180.
 
 ### Logic analyser
 
