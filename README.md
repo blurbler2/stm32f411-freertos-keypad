@@ -2,16 +2,20 @@
 
 A small FreeRTOS project for the **STM32F411E-DISCO** (32F411EDISCOVERY, MB1115) that reads a
 **4x4 key matrix** with a reusable keypad library, shows the key events on a **20x4 I2C LCD**
-(HD44780 behind a PCF8574T) and drives the four on-board LEDs.
+(HD44780 behind a PCF8574T), reads a **BMP180** pressure/temperature sensor on the same bus,
+measures distances with an **HC-SR04** ultrasonic sensor and drives the four on-board LEDs.
 It combines the building blocks from the RTOS course in one project: tasks, queues with a message
 struct, a binary semaphore given from an interrupt, mutexes for shared resources (UART, I2C bus),
 DMA with a semaphore from the "transfer complete" interrupt, a gatekeeper task for the display and
 task-switch tracing for a logic analyser.
 
 <p align="center">
-  <img src="docs/demo-lcd-and-keypad.jpg" width="450"
-       alt="Demo: STM32F411E-DISCO with the 4x4 keypad and the 20x4 LCD, which shows 'Keypad demo' and the last key event 'Key 9 RELEASE'">
+  <img src="docs/3-12-26-lecture-demo.jpg" width="450"
+       alt="Demo: STM32F411E-DISCO with the 20x4 LCD, keypad, BMP180 and HC-SR04; the LCD shows 'Keypad demo', 'Press a key', the BMP180 line 'T:22.6C p:1013.0hPa' and the distance 'd: 10.9 cm'">
 </p>
+
+The third LCD row shows temperature and pressure from the BMP180, the fourth row the distance
+from the HC-SR04, here 10.9 cm with a hand in front of the sensor.
 
 ```mermaid
 flowchart LR
@@ -39,8 +43,10 @@ flowchart LR
 | Keypad library logic (debounce, hold, repeat, multi-key) | Unit-tested on the PC (`tests/host`) |
 | LCD driver `lcd1602` (20x4, gatekeeper task, I2C bus mutex, DMA, timing diagram) | Unit-tested on the PC against a simulated HD44780 behind a PCF8574, with mocked FreeRTOS and DMA interrupt |
 | Older LCD library `lcd_i2c` (blocking, no RTOS) | Unit-tested on the PC; no longer used by the application |
+| BMP180 | Compensation unit-tested on the PC (data sheet case); temperature and pressure shown on the board |
+| HC-SR04 | Distance conversion unit-tested on the PC; distance shown on the board |
 | Complete firmware | Compiles and links for the STM32F411VE with arm-none-eabi-gcc against ST's HAL and FreeRTOS 10.3.1 |
-| Running on the real board | Keypad, LEDs and the 20x4 LCD with `lcd1602` (behind the level shifter) work; the LCD transfers run via DMA (row 4 shows `I2C: DMA`) |
+| Running on the real board | Keypad, LEDs, the 20x4 LCD with `lcd1602`, the BMP180 and the HC-SR04 work; the LCD is wired directly to PB7/PB8 (no level shifter needed), and its transfers run via DMA |
 | `.ioc` file | Opened in STM32CubeMX 6.18.1 and generated, including the DMA channel for I2C1 (I2C1_TX, DMA1 Stream 6) and the I2C1 event/error interrupts (see [docs/cubemx-setup.md](docs/cubemx-setup.md), B5/B6) |
 
 ## What it does
@@ -53,8 +59,13 @@ flowchart LR
 | Key `D` | Running light: one step per press, auto-repeat while held |
 | Any key | Shown in the second LCD row and logged on USART2, e.g. `Key 5 PRESS`, `Key 5 HOLD`, `Key 5 RELEASE` |
 | Blue user button B1 | Toggle all LEDs (interrupt + semaphore), `Button B1` on the LCD |
+| BMP180 (I2C1, `0x77`) | Third LCD row: `T:21.3C p:989.4hPa`, updated once per second |
+| HC-SR04 (TIM2/TIM3) | Fourth LCD row: `d: 42.7 cm`, about 5 times per second; errors as `d: no echo` or `d: out of range` |
 
-The fourth LCD row shows `I2C: DMA` or `I2C: blocking`, i.e. whether the LCD driver could use DMA.
+The BMP180 task takes the same I2C bus mutex as the LCD driver; the mutex is released while the
+sensor converts. If the sensor is missing, the display shows `BMP180: not found` and the task
+retries every 2 s. Whether the LCD uses DMA is reported on USART2 (`LCD found, I2C with DMA`).
+The BMP180 temperature is also used for the speed of sound of the HC-SR04.
 
 The LCD is optional. Without it the rest works the same, and the log says `LCD not found`. When
 the display answers, the log says `LCD found, I2C with DMA`, or why it falls back to blocking I2C,
@@ -113,15 +124,27 @@ each group.
 
 ### LCD wiring
 
-The display runs on 5 V, the STM32 on 3 V. A level shifter sits between the two I2C lines:
+The display runs on 5 V, the STM32 on 3 V. A level shifter is optional: PB7/PB8 are 5 V tolerant
+and the display module has pull-ups to its own VCC, so SDA/SCL can also be wired directly to the
+STM32 (see the troubleshooting note below). With a shifter, the wiring is:
 
-| STM32F411E-DISCO | Level shifter | I2C module of the LCD |
+| From | To | Purpose |
 |---|---|---|
-| 3V | LV | |
-| 5V | HV | VCC |
-| GND | GND (both sides, if it has two GND pins) | GND |
-| PB7 (I2C1_SDA) | LV1 ↔ HV1 | SDA |
-| PB8 (I2C1_SCL) | LV2 ↔ HV2 | SCL |
+| STM32 `3V` (P2 pin 5 or 6) | Shifter `LV` | 3.3 V reference for the low side |
+| STM32 `5V` (P2 pin 3 or 4) | Shifter `HV` | 5 V reference for the high side |
+| STM32 `5V` (the same pin) | LCD `VCC` | supply for the LCD module |
+| GND | Shifter `GND` (both sides) and LCD `GND` | common ground |
+| PB7 (`I2C1_SDA`) | Shifter `LV1` | SDA, low side |
+| Shifter `HV1` | LCD `SDA` | SDA, high side |
+| PB8 (`I2C1_SCL`) | Shifter `LV2` | SCL, low side |
+| Shifter `HV2` | LCD `SCL` | SCL, high side |
+
+- **`HV` is only the reference for the high side, not the LCD supply.** Run one wire from the
+  STM32 `5V` pin to `HV` and a **second** wire from the same `5V` pin to the LCD `VCC`. Do not
+  chain `5V -> HV -> VCC`: the module would not be powered.
+- If the LCD is powered from a separate 5 V supply, `HV` must go to **that same** 5 V (and the
+  grounds must be common), otherwise the high-side levels do not match.
+- `LV` must be 3.3 V and `HV` must be 5 V. Never put 5 V on `LV` or 3.3 V on `HV`.
 
 - **All grounds must be connected**: STM32, level shifter and display. Without GND the level
   shifter does not work.
@@ -131,9 +154,16 @@ The display runs on 5 V, the STM32 on 3 V. A level shifter sits between the two 
   PB6/PB9 are the I2C bus of the on-board audio chip and accelerometer. PB7 and PB8 are 5 V
   tolerant, so the display would also work without the level shifter.
 - The I2C address is set in `lcd1602.h`: `0x27` for the PCF8574T, `0x3F` for a PCF8574AT.
-- If the backlight is on but no text is visible, turn the **contrast potentiometer** on the
-  module. This is the most common "it does not work".
-- Why the level shifter is needed and how it works: [docs/lcd1602-library.md](docs/lcd1602-library.md#2-wiring-with-the-level-shifter-pegelwandler).
+- If the display is initialised but no text is visible (backlight on), turn the **contrast
+  potentiometer** on the module.
+- Why a level shifter is normally used and how it works:
+  [docs/lcd1602-library.md](docs/lcd1602-library.md#2-wiring-with-the-level-shifter-pegelwandler).
+
+**Display stays blank?** Test it without the level shifter: VCC to 5 V, GND to GND, SDA to PB7 and
+SCL to PB8. If it works directly but not through the shifter, the shifter is the fault: check
+LV = 3.3 V, HV = 5 V, **both** GND pins, and that LV1 ↔ HV1 is the SDA channel while LV2 ↔ HV2 is
+the SCL channel. A lit power LED or backlight only proves VCC/GND on the module; the controller is
+initialised over I2C, so without an ACK the display stays blank no matter how the contrast is set.
 
 | Other signal | STM32 pin |
 |---|---|
@@ -141,6 +171,62 @@ The display runs on 5 V, the STM32 on 3 V. A level shifter sits between the two 
 | User button B1 (on board) | PA0 |
 | Task trace 1..4 for the logic analyser | PE11 / PE12 / PE13 / PE14 |
 | USART2 TX / RX, 115200 8N1 | PA2 / PA3 |
+
+### BMP180 wiring
+
+The BMP180 (pressure/temperature, address `0x77`) shares I2C1 with the LCD and with it the bus
+mutex. **Level warning:** the BMP180 pins are only specified up to 3.6 V, while the LCD backpack
+pulls SDA/SCL to its own VCC (5 V). Either
+
+- put the **LCD behind the level shifter** (LCD on the 5 V side, STM32 and BMP180 on the 3.3 V
+  side), or
+- use a BMP180 module with its own level shifter.
+
+A direct connection to the 5 V bus is only allowed if the module explicitly supports 5 V on
+SDA/SCL.
+
+| BMP180 | Connection |
+|---|---|
+| VCC | 3.3 V (`3V` pin) |
+| GND | GND |
+| SDA | PB7 (3.3 V side) |
+| SCL | PB8 (3.3 V side) |
+
+The driver reads the chip ID (`0x55`) and the 22 calibration bytes once, then measures once per
+second with `oss = 1`. The bus mutex is taken for each register transfer and released during the
+conversion (about 13 ms), so the LCD keeps working. If the sensor is missing, the display shows
+`BMP180: not found` and the task retries every 2 s. The temperature appears together with the
+pressure in the third LCD row.
+
+### HC-SR04 wiring
+
+The HC-SR04 runs on 5 V and its echo output is a 5 V pulse. The trigger accepts the 3.3 V high
+from the STM32.
+
+| HC-SR04 | Connection |
+|---|---|
+| VCC | 5 V (`5V` pin, P2 pin 3 or 4) |
+| GND | GND |
+| Trig | PA15 (P2 pin 40), TIM2_CH1 |
+| Echo | PC6 (P2 pin 47), TIM3_CH1 — **not directly**: 5 V output |
+
+For the echo, use the level shifter (for example channel 3: `HV3` = echo, `LV3` = PC6) or a
+1 kΩ / 2 kΩ divider to 3.3 V. PC6 is a timer input without internal pull-up.
+
+The timers are configured at runtime by `hcsr04.c`, so a CubeMX code generation does not disturb
+them:
+
+| Timer | Setting |
+|---|---|
+| TIM2 (trigger) | PWM mode 1, PA15, PSC 15, ARR 59999, CCR1 10 → 10 µs high every 60 ms |
+| TIM3 (echo) | PWM input, PC6, PSC 15, ARR 65535, slave reset on TI1FP1, CH1 rising, CH2 falling |
+| TIM3 NVIC | priority 5 (the capture callback uses `xTaskNotifyFromISR`) |
+
+PSC 15 assumes the 16 MHz APB1 timer clock of this project (`PSC = timer clock in MHz - 1`); the
+driver computes it from `HAL_RCC_GetPCLK1Freq()` and rejects a clock that is not a multiple of
+1 MHz. The CC2 interrupt sends the pulse width to the waiting task with a task notification; no
+delay loop and no polling. The distance is `echo_us * (331.3 + 0.606 * T) / 2`, with `T` from the
+BMP180.
 
 ### Logic analyser
 
@@ -260,8 +346,30 @@ the ST-LINK: check the USB cable (it must be the mini-USB connector, not the mic
 **4. Debug (VS Code).** With the *Cortex-Debug* extension, a launch configuration with
 `"servertype": "openocd"`, `"configFiles": ["board/stm32f4discovery.cfg"]`, `"rtos": "FreeRTOS"`
 and `"gdbPath"` pointing to `arm-none-eabi-gdb` in the STM32CubeIDE toolchain folder from step 2
-stops at `main()` and shows the FreeRTOS tasks. The commands above can be added as VS Code tasks
-(`.vscode/` is not in the repository).
+stops at `main()` and shows the FreeRTOS tasks. `.vscode/tasks.json` provides the steps above as
+the tasks `Build` (default, incremental `make`), `Build (full, CubeIDE headless)`, `Clean` and
+`Flash`; `.vscode/launch.json` is the matching debug configuration. `Flash` builds first, and
+<kbd>F5</kbd> starts the debugger after a build.
+
+### Troubleshooting the VS Code build
+
+**`Build` exits with code 1 and prints `Project: file:/…/stm32f411-freertos-keypad can't be
+found!`** – that is the *headless* STM32CubeIDE build, which imports an Eclipse project and
+therefore needs `.project` and `.cproject`. Both are gitignored and only created by **GENERATE
+CODE** in STM32CubeMX (step 2 of *Getting started*), so a fresh clone has neither: the import
+finds no project and CubeIDE exits with 1. Because `Flash` has `"dependsOn": "Build"`, it never
+starts afterwards, which makes flashing look broken as well. The default `Build` task does not use
+Eclipse at all: it runs `make -C Debug` with the CubeIDE GCC, so it works as soon as `Debug/`
+exists. Only `Build (full, CubeIDE headless)` needs the CubeMX project files, and it is needed
+again only after source files were added or removed.
+
+**`Build` stops with `Debug/makefile is missing`** – `Debug/` is build output and not in the
+repository. Run **GENERATE CODE** in CubeMX, then `Build (full, CubeIDE headless)` once; from then
+on the fast `Build` task is enough.
+
+**Flashing does nothing** – check the `Build` task first: `Flash` runs only after a successful
+build. Then check the cable (mini-USB, ST-LINK) and the OpenOCD output for `Error: open failed`.
+`Target voltage` far below 3 V means the board is not powered.
 
 ### Seeing the output
 

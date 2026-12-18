@@ -3,7 +3,18 @@
 	"tasks": [
 		{
 			"label": "Build",
-			"detail": "Headless STM32CubeIDE build (Debug) -> Debug/stm32f411-freertos-keypad.elf",
+			"detail": "Incremental make in Debug/ with STM32CubeIDE's GCC toolchain (the default build task)",
+			"type": "shell",
+			"command": "test -f Debug/makefile || { echo 'Debug/makefile is missing: run GENERATE CODE in STM32CubeMX, then \"Build (full, CubeIDE headless)\" once.'; exit 1; }; TC=$(ls -d /Applications/STM32CubeIDE.app/Contents/Eclipse/plugins/*gnu-tools-for-stm32*/tools/bin | tail -1); PATH=\"$TC:$PATH\" make -C Debug -j8 all",
+			"group": { "kind": "build", "isDefault": true },
+			"problemMatcher": {
+				"base": "$gcc",
+				"fileLocation": ["relative", "${workspaceFolder}/Debug"]
+			}
+		},
+		{
+			"label": "Build (full, CubeIDE headless)",
+			"detail": "Regenerates Debug/makefile and rebuilds all sources. Needs .project/.cproject from GENERATE CODE in STM32CubeMX.",
 			"type": "process",
 			"command": "/Applications/STM32CubeIDE.app/Contents/MacOS/STM32CubeIDE",
 			"args": [
@@ -14,23 +25,6 @@
 				"-import", "${workspaceFolder}",
 				"-build", "stm32f411-freertos-keypad/Debug"
 			],
-			"group": { "kind": "build", "isDefault": true },
-			"problemMatcher": {
-				"base": "$gcc",
-				"fileLocation": ["relative", "${workspaceFolder}/Debug"]
-			}
-		},
-		{
-			"label": "Build (make, fast)",
-			"detail": "Incremental make in Debug/ with STM32CubeIDE's GCC 14.3 (run the full Build once first)",
-			"type": "shell",
-			"command": "make -C Debug -j8 all",
-			"options": {
-				"env": {
-					"PATH": "/Applications/STM32CubeIDE.app/Contents/Eclipse/plugins/com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.14.3.rel1.macos64_1.0.100.202602081740/tools/bin:${env:PATH}"
-				}
-			},
-			"group": "build",
 			"problemMatcher": {
 				"base": "$gcc",
 				"fileLocation": ["relative", "${workspaceFolder}/Debug"]
@@ -38,16 +32,9 @@
 		},
 		{
 			"label": "Clean",
-			"type": "process",
-			"command": "/Applications/STM32CubeIDE.app/Contents/MacOS/STM32CubeIDE",
-			"args": [
-				"--launcher.suppressErrors",
-				"-nosplash",
-				"-application", "org.eclipse.cdt.managedbuilder.core.headlessbuild",
-				"-data", "${env:HOME}/.stm32cubeide-headless-ws",
-				"-import", "${workspaceFolder}",
-				"-cleanBuild", "stm32f411-freertos-keypad/Debug"
-			],
+			"detail": "Removes the objects and outputs in Debug/",
+			"type": "shell",
+			"command": "make -C Debug clean",
 			"problemMatcher": []
 		},
 		{
